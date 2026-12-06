@@ -35,17 +35,17 @@ b_fav=+0.9169, b_sess=+0.8547, b_age=+0.4111, b_fade=+0.5019,
 b_zflat=+0.2548, b_r2=+0.2298, b_maxres=-0.9760, b_inter=+0.4311,
 b_droppeak=-1.0218`.
 
-## Validation (official checker, 13/13 public examples)
+## Validation (official checker: 12/13 pass; only p04 below the 0.4 bar)
 
 | set | score | set | score |
 | --- | --- | --- | --- |
-| ex1 | 1.0000 | p07 | 0.760 |
-| p01 | 0.469 | p08 | 0.936 |
-| p02 | 0.559 | p09 | 0.812 |
-| p03 | 0.765 | p10 | 1.000 |
-| p04 | 0.339 | p11 | 1.000 |
-| p05 | 0.637 | p12 | 1.000 |
-| p06 | 0.521 | | |
+| ex1 | 1.0000 | p07 | 0.7569 |
+| p01 | 0.4693 | p08 | 0.9364 |
+| p02 | 0.4693 | p09 | 0.7412 |
+| p03 | 0.7654 | p10 | 1.0000 |
+| p04 | 0.3392 | p11 | 1.0000 |
+| p05 | 0.6367 | p12 | 1.0000 |
+| p06 | 0.6013 | | |
 
 Strict 12-fold leave-one-week-out CV of this configuration: **8.7985/12,
 11/12 pass the 0.4 bar, 8/12 pass 0.6** (precision 66.0%, recall 51.5%).

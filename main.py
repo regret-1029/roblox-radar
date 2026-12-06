@@ -36,6 +36,10 @@ Q_MID = -0.0145
 Q_SCALE = 0.0025
 EMPTY_W = 0.90
 
+# Prior variance of the true log-growth slope, used when the Huber slope
+# is shrunk toward the platform drift in extract_game.
+TAU2 = 0.0144
+
 # Fixed full-fit weights (9 non-empty weeks, n=1725, 68 breakouts).
 B0 = -1.162246398361014
 B_PROJ = 0.7856124798047425
@@ -206,7 +210,7 @@ def extract_game(g, mu_week):
     y = [math.log(v + 1.0) for v in seq]
     a_f, g_f, sig_r, stt = _huber_line(y)
 
-    tau2 = 0.0144
+    tau2 = TAU2
     se2 = (sig_r * sig_r) / stt if stt > 1e-9 else 0.08
     g_shrunk = _clamp((tau2 * g_f + se2 * mu_week) / (tau2 + se2), -0.25, 0.30)
 
