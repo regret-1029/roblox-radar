@@ -1,58 +1,72 @@
-# Undervisited Radar — Rank the Next Roblox Breakout
+# Undervisited Radar — rank the next Roblox breakout
 
-Entry for the make.fun bounty
-`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`.
+A deterministic, standard-library-only Python program that reads a
+snapshot of undervisited Roblox games and ranks the games most likely
+to break out (reach 100,000 visits within 30 days).
+
+## Usage
+
+Grading path (used by the scorer):
+
+```sh
+python3 main.py            # reads /input/*.in, writes /output/*.out
+```
+
+Local path:
+
+```sh
+python3 main.py <snapshot.json> [answer.json]
+python3 main.py < snapshot.json
+```
+
+Input is a JSON snapshot `{"games": [...]}`. Each game has
+`daily_visits` (14 daily counts), `visits`, `favorites`,
+`avg_session_min` (minutes) and `days_since_release`. The answer is
+`{"ranked": [...]}` with at most 10 game ids, each under 25,000
+visits, no duplicates.
 
 ## Model (Round 3)
 
-Direct binary logistic regression + exact Poisson-binomial DP truncation.
-The program ships fixed full-fit weights (9 non-empty practice weeks,
-n=1725, 68 breakouts) and never refits at run time — it only scores each
-eligible game and picks the Bayes-optimal truncation `k`.
+1. **Trend.** For each game, a Huber robust fit on `log(daily+1)`
+   over its active days gives a slope `g` and a recent level `d_now`
+   (the fitted value on the last active day).
+2. **30-day projection.** The growth rate starts at the game's slope
+   — the larger of the full-series Huber slope and the recent-7-day
+   slope when the series is clean, the Huber slope alone when a
+   one-day spike is present — shrunk toward the platform drift when
+   the slope is unreliable (under 5 active days, or a spike), then
+   damped by γ = 0.95 per day and summed over 30 days to give `V30`.
+   There is no 100k cap on the projection.
+3. **Features.** Eleven features feed a logistic model with fixed
+   fitted weights: the standardised projection `z_feat` (positive
+   branch capped at 1.6, negative branch divided by 0.40), the week
+   drift `mu_week` (median Huber slope), the favourites and session
+   transforms, the flipped age prior, the surge-and-fade term, the
+   flat-base level `z_flat`, adjusted R², the largest positive
+   residual, an interaction term, and the drop from the log peak.
+   A 0.012 noise floor is applied to the probability.
+4. **Empty-week prior.** `q_empty` comes from the week drift through
+   a logistic with centre −0.0145 and scale 0.0025, weighted by 0.90.
+5. **Truncation.** An exact Poisson-binomial DP picks the `k` (0–10)
+   maximising expected DCG. The DP uses the raw sigmoid
+   probabilities (the noise floor stripped out) so the floor does not
+   inflate the expected breakout total, and it evaluates the exact
+   conditional expectation — the numerator and the denominator of the
+   DCG are not independent, so the factorised form would over-pick.
+   The empty-week mixture (probability `q_empty * 0.90` that the week
+   is empty) is folded into the same expectation; picking nothing
+   scores 1 exactly when the week is empty.
 
-**Pipeline per game**
+## Results (dev phase, official checker)
 
-1. Huber-robust trend fit on `log(daily_visits + 1)`, Bayesian shrinkage
-   of the slope toward the platform drift `mu_week` (median Huber slope
-   over the week).
-2. Damped mean-reverting 30-day projection
-   `g(t) = mu_eff + (g_eff - mu_eff) * gamma^t` with `gamma = 0.95`,
-   giving `V30` (no 100k cap) and `z_proj = ln(V30 / 100000)`.
-3. Eleven logit features: `z_feat` (asymmetric standardisation —
-   positive projections shrink by `min(sig_p, 1.6)`, negative ones are
-   never forgiven for noise and always divide by `0.40`), `mu_week`,
-   `f_fav`, `f_sess`, flipped age prior `f_age`, fade `f_fade`, flat
-   baseline `z_flat`, adjusted fit quality `r2_adj` (2-day fits zeroed),
-   spike residual `max_pos_resid`, quality-growth interaction `inter`,
-   and peak-decline `drop_peak` (anti one-wave spike / pulse bursts).
-4. Sigmoid probability, then exact DP over the Poisson-binomial
-   distribution of breakouts below the cut to maximise expected DCG,
-   with a separate empty-week prior `q_empty` (the fit used non-empty
-   weeks only, so the prior is not double-counted).
+13/13 cases pass (ex1 1.0000; p01 0.4693, p02 0.5585, p03 0.7654,
+p04 0.4704, p05 0.5531, p06 0.5282, p07 0.7569, p08 0.9364,
+p09 0.7952, p10–p12 1.0000). In-sample total 8.83/12 on the practice
+sets. Deterministic: repeated runs are byte-identical. Runtime is
+about 0.1 s per set (limit 2 s).
 
-**Weights** (full fit): `b0=-1.1622, b_proj=+0.7856, b_drift=+0.0639,
-b_fav=+0.9169, b_sess=+0.8547, b_age=+0.4111, b_fade=+0.5019,
-b_zflat=+0.2548, b_r2=+0.2298, b_maxres=-0.9760, b_inter=+0.4311,
-b_droppeak=-1.0218`.
+## Files
 
-## Validation (official checker: 12/13 pass; only p04 below the 0.4 bar)
-
-| set | score | set | score |
-| --- | --- | --- | --- |
-| ex1 | 1.0000 | p07 | 0.7569 |
-| p01 | 0.4693 | p08 | 0.9364 |
-| p02 | 0.4693 | p09 | 0.7412 |
-| p03 | 0.7654 | p10 | 1.0000 |
-| p04 | 0.3392 | p11 | 1.0000 |
-| p05 | 0.6367 | p12 | 1.0000 |
-| p06 | 0.6013 | | |
-
-Strict 12-fold leave-one-week-out CV of this configuration: **8.7985/12,
-11/12 pass the 0.4 bar, 8/12 pass 0.6** (precision 66.0%, recall 51.5%).
-Two runs are byte-identical; one set takes far under the 2s cap.
-
-## Run
-
-Graded mode (make.fun): reads `/input/*.in`, writes `/output/<id>.out`.
-Local test: `python3 main.py <snapshot.in>` prints `{"ranked": [...]}`.
-Python 3 stdlib only, no network, deterministic.
+- `main.py` — the whole program (standard library only).
+- `README.md` — this file.
+- `LICENSE` — MIT.

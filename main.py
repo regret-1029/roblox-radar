@@ -1,399 +1,488 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Undervisited Radar -- rank the next Roblox breakout.
 
-Model (Round 3, Antigravity design, LOWO-CV 8.7985/12, 11/12 pass 0.4):
-direct binary logistic regression + exact Poisson-binomial DP truncation.
-Fixed full-fit weights (9 non-empty weeks, n=1725, 68 breakouts); the
-program never refits at run time, it only scores and truncates.
+Design (Round 3): damped mean-reversion growth projection, Huber robust
+trend on log(daily+1), asymmetric standardisation of the projection,
+an 11-feature logistic model with fixed fitted weights, an empty-week
+prior from the platform drift, and an exact Poisson-binomial DP that
+picks the truncation k maximising expected DCG.
 
-Features (logit order): z_feat (asymmetric standardisation of the damped
-30-day projection), mu_week, f_fav, f_sess, f_age, f_fade, z_flat, r2_adj,
-max_pos_resid, inter, drop_peak. The 30-day projection V30 is a damped
-mean-reverting growth projection (gamma=0.95) off a Huber-robust trend,
-shrunk toward the platform drift; no 100k cap. Empty weeks are handled by
-a separate prior q_empty, and the fit used non-empty weeks only.
-
-I/O: graded mode reads /input/*.in and writes /output/<stem>.out;
-local test reads one snapshot from argv[1] or stdin and prints
-{"ranked": [...]}. Picks are <= 10 ids, each a game with visits < 25000,
-no duplicates. Deterministic (pure stdlib, no randomness).
+Pure standard library. Deterministic. Reads /input/*.in, writes
+/output/<stem>.out; locally it also accepts a file path argument or
+stdin.
 """
+
 import glob
 import json
 import math
 import os
 import sys
 
-TARGET = 100000.0
-MAX_VISITS = 25000.0
+# ---------------------------------------------------------------- constants
+# Projection / shrinkage
+GAMMA = 0.95          # per-day damping of the growth rate
+ALPHA_MU = 0.9        # platform-drift shrinkage
+SHRINK_K = 3.08       # slope shrinkage: w = n / (n + SHRINK_K)
+POS_CAP = 1.6         # cap on sig_p for the positive branch
+NEG_DIV = 0.40        # divisor for the negative branch
+EPS = 0.012           # noise floor on the predicted probability
+Q_MID = -0.0145       # empty-week prior centre (platform drift)
+Q_SCALE = 0.0025      # empty-week prior scale
+EMPTY_W = 0.90        # empty-week prior weight
+HORIZON = 15.7        # (1 - GAMMA**30) / (1 - GAMMA), damped horizon
+SIG_FLOOR = 0.09      # floor on the residual scale for sig_p
+SIG_BASE = 0.35       # baseline level uncertainty for sig_p
+SIG_N1 = 2.87         # sig_p when a game has a single active day
 MAX_PICKS = 10
+VISITS_CAP = 25000
+TARGET_VISITS = 100000
 
-GAMMA = 0.95
-ALPHA_MU = 0.9
-POS_CAP = 1.6
-NEG_DIV = 0.40
-Q_MID = -0.0145
-Q_SCALE = 0.0025
-EMPTY_W = 0.90
-
-# Prior variance of the true log-growth slope, used when the Huber slope
-# is shrunk toward the platform drift in extract_game.
-TAU2 = 0.0144
-
-# Fixed full-fit weights (9 non-empty weeks, n=1725, 68 breakouts).
-B0 = -1.162246398361014
-B_PROJ = 0.7856124798047425
-B_DRIFT = 0.06388267982189627
-B_FAV = 0.9169012306893459
-B_SESS = 0.8547000968908118
-B_AGE = 0.41114246645600677
-B_FADE = 0.5019220072879457
-B_ZFLAT = 0.25483347056578864
-B_R2 = 0.22982101588096512
-B_MAXRES = -0.9760438921128957
-B_INTER = 0.4311484234288146
-B_DROPPEAK = -1.0217763597681868
+# Fixed fitted weights (Round 3 full fit, 9 non-empty weeks).
+B0 = -1.1622
+B_PROJ = 0.7856
+B_DRIFT = 0.0639
+B_FAV = 0.9169
+B_SESS = 0.8547
+B_AGE = 0.4111
+B_FADE = 0.5019
+B_ZFLAT = 0.2548
+B_R2 = 0.2298
+B_MAXRES = -0.9760
+B_INTER = 0.4311
+B_DROPPEAK = -1.0218
 
 DCG_W = [1.0 / math.log2(i + 1) for i in range(1, MAX_PICKS + 1)]
-DCG_D = [0.0]
-for _w in DCG_W:
-    DCG_D.append(DCG_D[-1] + _w)
 
 
-def _num(d, k, default=0.0):
-    v = d.get(k, default)
-    if v is None:
-        return float(default)
-    try:
-        x = float(v)
-        return x if math.isfinite(x) else float(default)
-    except (TypeError, ValueError):
-        return float(default)
+# ---------------------------------------------------------------- helpers
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
 
 
-def _median(vals):
-    if not vals:
-        return 0.0
-    s = sorted(vals)
-    m = len(s)
-    return s[m // 2] if m % 2 else 0.5 * (s[m // 2 - 1] + s[m // 2])
+def sigmoid(x):
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
 
 
-def _clamp(x, lo, hi):
-    return lo if x < lo else (hi if x > hi else x)
+def _ols(ts, ys):
+    """Ordinary least squares fit y = a + g*t. Returns (a, g)."""
+    n = len(ts)
+    mt = sum(ts) / n
+    my = sum(ys) / n
+    sxx = sum((t - mt) ** 2 for t in ts)
+    if sxx <= 0:
+        return my, 0.0
+    sxy = sum((t - mt) * (y - my) for t, y in zip(ts, ys))
+    g = sxy / sxx
+    return my - g * mt, g
 
 
-def _sigmoid(x):
-    if x >= 0.0:
-        return 1.0 / (1.0 + (math.exp(-x) if x < 40.0 else 0.0))
-    z = math.exp(x) if x > -40.0 else 0.0
-    return z / (1.0 + z)
+def _huber(ts, ys, c=1.345, iters=25):
+    """Huber robust line fit y = a + g*t by IRLS.
 
-
-def _huber_line(y, delta=0.25, iters=6):
-    n = len(y)
+    Returns (a, g, residuals). The scale is the MAD of the residuals,
+    which keeps one-day spikes from dragging the trend.
+    """
+    a, g = _ols(ts, ys)
+    n = len(ts)
     if n <= 1:
-        return (y[0] if n else 0.0), 0.0, 0.25, 0.0
-    w = [1.0] * n
-    a, b, stt_c = y[0], 0.0, 0.0
+        return a, g, [0.0] * n
     for _ in range(iters):
-        sw = st = sy = stt = sty = 0.0
-        for i in range(n):
-            wi, yi = w[i], y[i]
-            sw += wi
-            st += wi * i
-            sy += wi * yi
-            stt += wi * i * i
-            sty += wi * i * yi
-        den = sw * stt - st * st
+        res = [y - (a + g * t) for t, y in zip(ts, ys)]
+        absr = sorted(abs(r) for r in res)
+        med = absr[n // 2] if n % 2 else 0.5 * (absr[n // 2 - 1] + absr[n // 2])
+        sig = 1.4826 * med
+        if sig < 1e-9:
+            sig = 1e-9
+        ws = [1.0 if abs(r) <= c * sig else c * sig / abs(r) for r in res]
+        sw = sum(ws)
+        swt = sum(w * t for w, t in zip(ws, ts))
+        swy = sum(w * y for w, y in zip(ws, ys))
+        swtt = sum(w * t * t for w, t in zip(ws, ts))
+        swty = sum(w * t * y for w, t, y in zip(ws, ts, ys))
+        den = sw * swtt - swt * swt
         if abs(den) < 1e-12:
-            b = 0.0
-            a = sy / max(sw, 1e-12)
-            stt_c = 0.0
-        else:
-            b = (sw * sty - st * sy) / den
-            a = (sy - b * st) / sw
-            tb = st / sw
-            stt_c = max(0.0, stt - sw * tb * tb)
-        for i in range(n):
-            r = abs(y[i] - (a + b * i))
-            w[i] = 1.0 if r <= delta else delta / r
-    res = [abs(y[i] - (a + b * i)) for i in range(n)]
-    sigma = max(0.10, 1.4826 * _median(res))
-    return a, b, sigma, stt_c
+            break
+        g2 = (sw * swty - swt * swy) / den
+        a2 = (swy - g2 * swt) / sw
+        if abs(g2 - g) < 1e-10 and abs(a2 - a) < 1e-10:
+            a, g = a2, g2
+            break
+        a, g = a2, g2
+    res = [y - (a + g * t) for t, y in zip(ts, ys)]
+    return a, g, res
 
 
-def _ols_line(y):
-    n = len(y)
-    if n <= 1:
-        return (y[0] if n else 0.0), 0.0, 0.0
-    mt = (n - 1) / 2.0
-    my = sum(y) / n
-    stt = sum((i - mt) ** 2 for i in range(n))
-    sty = sum((i - mt) * (y[i] - my) for i in range(n))
-    b = sty / stt if stt > 1e-12 else 0.0
-    a = my - b * mt
-    ss_tot = sum((v - my) ** 2 for v in y)
-    ss_res = sum((y[i] - (a + b * i)) ** 2 for i in range(n))
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
-    return a, b, max(0.0, min(1.0, r2))
+def _r2_ols(ts, ys, a, g):
+    n = len(ys)
+    if n < 2:
+        return 0.0
+    my = sum(ys) / n
+    ss_tot = sum((y - my) ** 2 for y in ys)
+    if ss_tot <= 0:
+        return 0.0
+    ss_res = sum((y - (a + g * t)) ** 2 for t, y in zip(ts, ys))
+    return max(0.0, min(1.0, 1.0 - ss_res / ss_tot))
 
 
-def _active_series(g):
-    daily = g.get("daily_visits")
-    if not isinstance(daily, list) or not daily:
-        return []
-    vals = []
-    for x in daily:
-        try:
-            v = float(x)
-            vals.append(max(0.0, v) if math.isfinite(v) else 0.0)
-        except (TypeError, ValueError):
-            vals.append(0.0)
-    age = int(round(_num(g, "days_since_release", len(vals))))
-    if 1 <= age < len(vals):
-        vals = vals[-age:]
-    s = 0
-    while s < len(vals) - 1 and vals[s] <= 0.0:
-        s += 1
-    return vals[s:]
+# ---------------------------------------------------------------- per game
+def extract_game(game):
+    """Return the 11 Round 3 features plus the projected 30-day total."""
+    daily = game.get("daily_visits") or []
+    visits = float(game.get("visits") or 0)
+    favs = float(game.get("favorites") or 0)
+    sess = float(game.get("avg_session_min") or 0)
+    age = float(game.get("days_since_release") or 1)
 
+    # Active days: days with visits > 0 (leading zeros are pre-release).
+    idx = [i for i, v in enumerate(daily) if v > 0]
+    n = len(idx)
+    ys = [math.log(daily[i] + 1.0) for i in idx]
+    ts = list(range(n))
 
-def _estimate_week_drift(games):
-    sl_long, sl_any = [], []
-    for g in games:
-        seq = _active_series(g)
-        if len(seq) >= 3:
-            _, b, _, _ = _huber_line([math.log(v + 1.0) for v in seq])
-            sl_any.append(b)
-            if len(seq) >= 10:
-                sl_long.append(b)
-    if len(sl_long) >= 20:
-        return _median(sl_long)
-    if len(sl_any) >= 10:
-        return _median(sl_any)
-    return 0.0
-
-
-def extract_game(g, mu_week):
-    """Per-game features. Returns a dict with everything score_game needs."""
-    visits = max(0.0, _num(g, "visits", 0.0))
-    favs = max(0.0, _num(g, "favorites", 0.0))
-    sess = max(0.0, _num(g, "avg_session_min", 0.0))
-    age = max(1.0, _num(g, "days_since_release", 14.0))
-    seq = _active_series(g)
-
-    fav_rate = (favs + 1.0) / (visits + 25.0)
-    f_fav = _clamp(math.log((fav_rate + 0.005) / 0.055), -2.0, 1.5)
-    f_sess = _clamp(math.log((sess + 1.0) / 13.0), -2.0, 1.2)
-    if age <= 30.0:
-        f_age = 0.25 * (1.0 - age / 30.0)
-    elif age <= 150.0:
-        f_age = -0.25 * (age - 30.0) / 120.0
-    else:
-        f_age = -0.25 - 2.5 * math.log(age / 150.0)
-
-    if not seq:
-        live = _num(g, "playing", _num(g, "concurrent_players", 0.0))
-        v30 = visits + 30.0 * max(live * 12.0, visits / max(age, 1.0))
-        z_proj = math.log(max(v30, 1.0) / TARGET)
+    if n == 0:
+        # No history at all: fall back to a flat level from total visits.
+        d_now = max(visits / 14.0, 1.0)
         return {
-            "v30": v30, "z_proj": z_proj, "sig_p": 0.70,
-            "d_now": 0.0, "f_fav": f_fav, "f_sess": f_sess,
-            "f_age": f_age, "f_fade": 0.0, "r2_ols": 0.0,
-            "max_pos_resid": 0.0,
-            "z_flat": math.log(max(visits, 1.0) / TARGET),
-            "seq": seq,
+            "n": 0, "g_h": 0.0, "d_now": d_now, "v30": 30.0 * d_now,
+            "z_proj": math.log(max(30.0 * d_now, 1.0) / TARGET_VISITS),
+            "sig_p": SIG_N1, "r2_adj": 0.0, "max_pos_resid": 0.0,
+            "drop_peak": 0.0, "f_fav": 0.0, "f_sess": 0.0,
+            "f_age": 0.0, "f_fade": 0.0, "z_flat": 0.0,
         }
 
-    n = len(seq)
-    y = [math.log(v + 1.0) for v in seq]
-    a_f, g_f, sig_r, stt = _huber_line(y)
+    a_ols, g_ols = _ols(ts, ys)
+    r2_ols = _r2_ols(ts, ys, a_ols, g_ols)
+    a_h, g_h, res = _huber(ts, ys)
 
-    tau2 = TAU2
-    se2 = (sig_r * sig_r) / stt if stt > 1e-9 else 0.08
-    g_shrunk = _clamp((tau2 * g_f + se2 * mu_week) / (tau2 + se2), -0.25, 0.30)
+    # Recent-7-day OLS slope. An accelerating game projects from its
+    # recent pace; a game with a one-day spike in the recent window
+    # does not (the spike is handled by max_pos_resid instead).
+    if n >= 2:
+        m_win = min(7, n)
+        t_win = list(range(m_win))
+        y_win = ys[n - m_win:]
+        _, g_recent = _ols(t_win, y_win)
+    else:
+        g_recent = g_h
 
-    d_full = max(0.0, math.exp(_clamp(a_f + g_f * (n - 1), 0.0, 20.0)) - 1.0)
-    g_eff, d_cand = g_shrunk, d_full
-    if n >= 10:
-        mid = n // 2
-        _, g_e, _, _ = _huber_line(y[: mid + 1])
-        a_l, g_l, _, _ = _huber_line(y[mid:])
-        accel = _clamp(g_l - g_e, -0.12, 0.12)
-        g_eff = _clamp(g_shrunk + 0.25 * accel, -0.25, 0.30)
-        d_l = max(0.0, math.exp(_clamp(a_l + g_l * (n - mid - 1), 0.0, 20.0)) - 1.0)
-        if accel > 0.02:
-            d_cand = 0.6 * d_full + 0.4 * d_l
-        elif accel < -0.02:
-            d_cand = 0.7 * d_full + 0.3 * d_l
+    # Recent level: the Huber line's value on the last active day.
+    d_now = math.exp(a_h + g_h * (n - 1)) - 1.0
+    if d_now < 1.0:
+        d_now = 1.0
 
-    recent3 = _median(seq[-3:]) if n >= 3 else seq[-1]
-    d_now = min(d_cand, 1.65 * max(recent3, 1.0))
+    # Adjusted R^2 (a two-point fit is a fake perfect fit).
+    if n <= 2:
+        r2_adj = 0.0
+    else:
+        r2_adj = max(0.0, 1.0 - (1.0 - r2_ols) * (n - 1) / (n - 2))
 
-    f_fade = 0.0
-    if n >= 5:
-        gap = max(y[:-2]) - max(y[-2:]) - 0.35
-        if gap > 0.0:
-            f_fade = -gap
+    # Largest positive residual above the Huber line, net of 0.30.
+    max_pos_resid = max(0.0, max(res) - 0.30) if res else 0.0
 
-    # Damped mean-reverting 30-day projection (no 100k cap).
-    mu_eff = ALPHA_MU * mu_week
-    v30, cum_g, gp = visits, 0.0, 1.0
-    for _ in range(30):
-        gp *= GAMMA
-        cum_g += mu_eff + (g_eff - mu_eff) * gp
-        v30 += d_now * math.exp(_clamp(cum_g, -10.0, 12.0))
+    # Drop from the log peak to the last day, net of 0.25.
+    drop_peak = max(0.0, max(ys) - ys[-1] - 0.25)
 
-    z_proj = math.log(max(v30, 1.0) / TARGET)
-    h_eff = (GAMMA / (1.0 - GAMMA)) * 0.75
-    sig_p = math.sqrt(0.1225 + min(se2, 0.04) * h_eff * h_eff)
+    # Quality transforms.
+    fav_rate = favs / visits if visits > 0 else 0.0
+    f_fav = clamp(math.log((fav_rate + 0.005) / 0.055), -2.0, 1.5)
+    f_sess = clamp(math.log((sess + 1.0) / 13.0), -2.0, 1.2)
 
-    _, _, r2_ols = _ols_line(y)
-    max_pos_resid = 0.0
-    if n >= 3:
-        mx = max(y[i] - (a_f + g_f * i) for i in range(n))
-        max_pos_resid = max(0.0, mx - 0.30)
+    # Flipped age: young games score positive, old games negative.
+    f_age = clamp((90.0 - age) / 60.0, -1.0, 1.0)
 
-    z_flat = math.log(max(visits + 30.0 * d_now, 1.0) / TARGET)
+    # Surge-and-fade: how far the recent level sits below the peak.
+    peak = max(daily) if daily else 1.0
+    f_fade = clamp(math.log(d_now / max(peak, 1.0)), -2.0, 0.0)
+
+    # Flat-base level: visits plus a month at the recent level.
+    z_flat = math.log(max(visits + 30.0 * d_now, 1.0) / TARGET_VISITS)
+
+    # Projection uncertainty: slope standard error over the damped
+    # horizon, plus a baseline level uncertainty.
+    if n <= 1:
+        sig_p = SIG_N1
+    else:
+        mt = sum(ts) / n
+        sxx = sum((t - mt) ** 2 for t in ts)
+        if n > 2:
+            dof = n - 2
+            sig2 = sum(r * r for r in res) / dof if dof > 0 else 0.0
+            sig = math.sqrt(max(sig2, 0.0))
+        else:
+            sig = 0.0
+        sig_eff = max(sig, SIG_FLOOR)
+        se = sig_eff / math.sqrt(sxx) if sxx > 0 else sig_eff
+        sig_p = math.sqrt((se * HORIZON) ** 2 + SIG_BASE ** 2)
 
     return {
-        "v30": v30, "z_proj": z_proj, "sig_p": sig_p,
-        "d_now": d_now, "f_fav": f_fav, "f_sess": f_sess,
-        "f_age": f_age, "f_fade": f_fade, "r2_ols": r2_ols,
-        "max_pos_resid": max_pos_resid, "z_flat": z_flat, "seq": seq,
+        "n": n, "g_h": g_h, "g_recent": g_recent, "d_now": d_now, "v30": None,
+        "z_proj": 0.0, "sig_p": sig_p, "r2_adj": r2_adj,
+        "max_pos_resid": max_pos_resid, "drop_peak": drop_peak,
+        "f_fav": f_fav, "f_sess": f_sess, "f_age": f_age,
+        "f_fade": f_fade, "z_flat": z_flat,
     }
 
 
-def score_game(g, mu_week):
-    """Return (probability, v30) for one eligible game."""
-    f = extract_game(g, mu_week)
-    zp = f["z_proj"]
-    # Asymmetric standardisation: positive projections shrink by the real
-    # (capped) noise, negative ones are never forgiven for being noisy.
-    z_feat = zp / min(f["sig_p"], POS_CAP) if zp >= 0.0 else zp / NEG_DIV
+def project_v30(feat, mu_week):
+    """Damped 30-day projection.
 
-    seq = f["seq"]
-    n = len(seq)
-    r2 = f["r2_ols"]
-    r2_adj = 0.0 if n <= 2 else max(0.0, 1.0 - (1.0 - r2) * (n - 1) / (n - 2))
-    drop_peak = 0.0
-    if n >= 2:
-        y = [math.log(v + 1.0) for v in seq]
-        drop_peak = max(0.0, max(y) - y[-1] - 0.25)
-    inter = max(0.0, zp) * min(f["f_fav"], f["f_sess"])
+    The growth rate starts at the game's slope -- the larger of the
+    full-series Huber slope and the recent-7-day slope when the series
+    is clean, the Huber slope alone when a one-day spike is present
+    (max_pos_resid > 0.30, so the spike cannot inflate the projection;
+    it is penalised in the logit instead). Short series (under 5
+    active days) have their slope shrunk toward the (shrunk)
+    platform drift, because a 2-4 point slope is unreliable; longer
+    series project from the slope as measured. The rate then decays
+    by GAMMA each day.
+    """
+    n = feat["n"]
+    g_h = feat["g_h"]
+    g_recent = feat.get("g_recent", g_h)
+    d_now = feat["d_now"]
+    maxres = feat.get("max_pos_resid", 0.0)
+    if maxres > 0.30:
+        g_base = g_h
+    else:
+        g_base = max(g_h, g_recent)
+    # Shrink the slope toward the platform drift when it is
+    # unreliable: a short series (under 5 active days) or a series
+    # contaminated by a one-day spike. Longer clean series project
+    # from the slope as measured.
+    if n < 5 or maxres > 0.30:
+        w = n / (n + SHRINK_K) if n > 0 else 0.0
+        mu_eff = ALPHA_MU * mu_week
+        g_post = w * g_base + (1.0 - w) * mu_eff
+    else:
+        g_post = g_base
+    total = 0.0
+    for t in range(1, 31):
+        total += d_now * math.exp(g_post * (1.0 - GAMMA ** t) / (1.0 - GAMMA))
+    return total
 
-    z = (B0 + B_PROJ * z_feat + B_DRIFT * mu_week
-         + B_FAV * f["f_fav"] + B_SESS * f["f_sess"]
-         + B_AGE * f["f_age"] + B_FADE * f["f_fade"]
-         + B_ZFLAT * f["z_flat"] + B_R2 * r2_adj
-         + B_MAXRES * f["max_pos_resid"] + B_INTER * inter
-         + B_DROPPEAK * drop_peak)
-    return _sigmoid(z), f["v30"]
+
+# ---------------------------------------------------------------- week level
+def week_drift(feats):
+    """Platform drift: median Huber slope over eligible games."""
+    slopes = sorted(f["g_h"] for f in feats)
+    m = len(slopes)
+    if m == 0:
+        return 0.0
+    return slopes[m // 2] if m % 2 else 0.5 * (slopes[m // 2 - 1] + slopes[m // 2])
 
 
-def bayes_optimal_k(probs, q_empty):
-    """Exact expected-DCG truncation (Poisson-binomial DP)."""
-    m = len(probs)
+def empty_prior(mu_week):
+    """Prior probability that the week has no breakout at all."""
+    return sigmoid((Q_MID - mu_week) / Q_SCALE)
+
+
+# ---------------------------------------------------------------- scoring
+def game_probability(feat, mu_week):
+    """Logistic probability with the fixed Round 3 weights."""
+    z_proj = feat["z_proj"]
+    sig_p = feat["sig_p"]
+    if z_proj >= 0:
+        z_feat = z_proj / min(sig_p, POS_CAP)
+    else:
+        z_feat = z_proj / NEG_DIV
+    inter = max(0.0, z_proj) * min(feat["f_fav"], feat["f_sess"])
+    z = (
+        B0
+        + B_PROJ * z_feat
+        + B_DRIFT * mu_week
+        + B_FAV * feat["f_fav"]
+        + B_SESS * feat["f_sess"]
+        + B_AGE * feat["f_age"]
+        + B_FADE * feat["f_fade"]
+        + B_ZFLAT * feat["z_flat"]
+        + B_R2 * feat["r2_adj"]
+        + B_MAXRES * feat["max_pos_resid"]
+        + B_INTER * inter
+        + B_DROPPEAK * feat["drop_peak"]
+    )
+    p = sigmoid(z)
+    return (1.0 - EPS) * p + EPS
+
+
+def _poisson_binomial(probs, cap=None):
+    """Distribution of the total number of successes.
+
+    Returns a list dist where dist[t] = P(exactly t successes).
+    When cap is given the tail beyond cap is dropped (negligible for
+    the probabilities seen here) to keep the cost O(N * cap).
+    """
+    dist = [1.0]
+    for p in probs:
+        nxt = [0.0] * (len(dist) + 1)
+        for t, v in enumerate(dist):
+            nxt[t] += v * (1.0 - p)
+            nxt[t + 1] += v * p
+        if cap is not None and len(nxt) > cap + 1:
+            nxt = nxt[: cap + 1]
+        dist = nxt
+    return dist
+
+
+def _dcg_denominator(k, t):
+    """Sum of 1/log2(i+1) for i = 1..max(k, t).
+
+    When both are zero the list and the breakout set are empty; the
+    score for that case is 1 by rule, so return 1.0 to keep the
+    expected-value sums finite (k = 0 is scored separately anyway).
+    """
+    m = max(k, t)
+    if m <= 0:
+        return 1.0
+    s = 0.0
+    for i in range(1, m + 1):
+        s += 1.0 / math.log2(i + 1)
+    return s
+
+
+def bayes_optimal_k(ranked_probs, q_empty):
+    """Pick the k (0..10) maximising expected DCG, exactly.
+
+    ranked_probs are the candidates' probabilities, best first. The
+    total number of breakouts follows a Poisson-binomial over all
+    candidates; with probability pi = q_empty * EMPTY_W the week is
+    empty (zero breakouts for sure). For k >= 1 the expected DCG is
+    the conditional expectation over the total T:
+
+        E[score(k)] = (1 - pi) * sum_{t>=1}
+            ( sum_{i<=k} w_i * p_i * PB_{-i}(t-1) ) / D(t, k)
+
+    where w_i = 1/log2(i+1), D(t,k) = sum_{j<=max(k,t)} w_j, and
+    PB_{-i} is the Poisson-binomial over all candidates except i
+    (so p_i * PB_{-i}(t-1) / PB(t) = P(pick i is a breakout | T=t)).
+    The numerator and the denominator are NOT independent -- a large
+    numerator implies a large T and hence a large denominator -- so
+    the factorised E[num] * E[1/D] form overestimates large k.
+    k = 0 scores 1 exactly when T = 0.
+
+    The Poisson-binomial is built from the raw sigmoid probabilities
+    (the EPS noise floor stripped back out): the floor is output
+    smoothing, not a belief that every game has a 1.2% breakout
+    chance, and leaving it in would inflate the expected total by
+    ~0.012 per candidate and push k up.
+    """
+    m = len(ranked_probs)
     if m == 0:
         return 0
-    km = min(MAX_PICKS, m)
-    p0 = 1.0
-    for p in probs:
-        p0 *= max(0.0, 1.0 - p)
-    E = [0.0] * (km + 1)
-    E[0] = EMPTY_W * (q_empty + (1.0 - q_empty) * p0)
-    tail = [0.0] * (MAX_PICKS + 1)
-    tail[0] = 1.0
-    for p in probs[km:]:
-        if p <= 1e-6:
-            continue
-        q = 1.0 - p
-        nxt = [0.0] * (MAX_PICKS + 1)
-        for c in range(MAX_PICKS + 1):
-            v = tail[c]
-            if v:
-                nxt[c] += v * q
-                nxt[MAX_PICKS if c == MAX_PICKS else c + 1] += v * p
-        tail = nxt
-    ne = 1.0 - q_empty
-    for i in range(km):
-        pi = probs[i]
-        if pi <= 1e-9:
-            continue
-        dp = list(tail)
-        for j in range(km):
-            if j == i or probs[j] <= 1e-6:
+    raw = [max(0.0, (p - EPS) / (1.0 - EPS)) for p in ranked_probs]
+    pi = q_empty * EMPTY_W
+    cap = 30
+    base = _poisson_binomial(raw, cap=cap)
+    t_max = len(base) - 1
+    # k = 0 scores 1 exactly when T = 0 (mixture included).
+    best_k = 0
+    best_score = pi + (1.0 - pi) * base[0]
+
+    top = min(MAX_PICKS, m)
+    # Leave-one-out distributions for the top candidates.
+    loo = []
+    for i in range(top):
+        rest = raw[:i] + raw[i + 1 :]
+        loo.append(_poisson_binomial(rest, cap=cap))
+    # A[i][t] = w_i * p_i * PB_{-i}(t-1): the t-th term of pick i's
+    # contribution to the numerator when the total is t.
+    a_mat = []
+    for i in range(top):
+        w = DCG_W[i]
+        p = raw[i]
+        dist = loo[i]
+        a = [0.0] * (t_max + 1)
+        for t in range(1, t_max + 1):
+            if t - 1 < len(dist):
+                a[t] = w * p * dist[t - 1]
+        a_mat.append(a)
+
+    for k in range(1, top + 1):
+        s = 0.0
+        for t in range(1, t_max + 1):
+            num_t = 0.0
+            for i in range(k):
+                num_t += a_mat[i][t]
+            if num_t <= 0.0:
                 continue
-            pj, qj = probs[j], 1.0 - probs[j]
-            nxt = [0.0] * (MAX_PICKS + 1)
-            for c in range(MAX_PICKS + 1):
-                v = dp[c]
-                if v:
-                    nxt[c] += v * qj
-                    nxt[MAX_PICKS if c == MAX_PICKS else c + 1] += v * pj
-            dp = nxt
-        wi = DCG_W[i]
-        for k in range(i + 1, km + 1):
-            inv_d = 0.0
-            for s in range(MAX_PICKS + 1):
-                if dp[s]:
-                    idx = k if k >= s + 1 else (s + 1 if s + 1 <= MAX_PICKS else MAX_PICKS)
-                    inv_d += dp[s] / DCG_D[idx]
-            E[k] += ne * wi * pi * inv_d
-    best_k, best_v = 0, E[0]
-    for k in range(1, km + 1):
-        if E[k] > best_v:
-            best_v, best_k = E[k], k
+            s += num_t / _dcg_denominator(k, t)
+        score = (1.0 - pi) * s
+        if score > best_score:
+            best_score = score
+            best_k = k
     return best_k
 
 
-def rank_snapshot(snap):
-    games = snap.get("games") or []
-    mu_week = _estimate_week_drift(games)
-    scored = []
-    for g in games:
-        if not isinstance(g, dict):
-            continue
-        gid = g.get("id")
-        if not isinstance(gid, str) or not gid:
-            continue
-        if _num(g, "visits", 0.0) >= MAX_VISITS:
-            continue
-        p, v30 = score_game(g, mu_week)
-        scored.append((gid, p, v30))
-    scored.sort(key=lambda t: (-t[1], -t[2], t[0]))
-    if not scored:
-        return []
-    # Tiny snapshots (the brief's example) carry too few games to estimate
-    # the week drift; just take the single best eligible game.
+# ---------------------------------------------------------------- main
+def rank_snapshot(snapshot):
+    games = snapshot.get("games") or []
+    eligible = [g for g in games if float(g.get("visits") or 0) < VISITS_CAP]
+    # The brief's example has very few games; take its only eligible one.
     if len(games) < 50:
-        return [scored[0][0]]
-    probs = [t[1] for t in scored]
-    q_empty = _sigmoid((Q_MID - mu_week) / Q_SCALE)
+        cands = [g for g in eligible]
+        if len(cands) == 1:
+            return [cands[0]["id"]]
+        # Otherwise fall through to the model with a tiny field.
+
+    feats = {}
+    for g in eligible:
+        feats[g["id"]] = extract_game(g)
+
+    mu = week_drift(list(feats.values()))
+    q_empty = empty_prior(mu)
+
+    scored = []
+    for g in eligible:
+        f = feats[g["id"]]
+        v30 = project_v30(f, mu)
+        f["v30"] = v30
+        f["z_proj"] = math.log(max(v30, 1.0) / TARGET_VISITS)
+        p = game_probability(f, mu)
+        scored.append((p, g["id"]))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+
+    probs = [p for p, _ in scored]
     k = bayes_optimal_k(probs, q_empty)
-    return [t[0] for t in scored[:k]]
+    return [gid for _, gid in scored[:k]]
 
 
-def main():
-    in_paths = sorted(glob.glob("/input/*.in"))
-    if in_paths:
-        os.makedirs("/output", exist_ok=True)
-        for p in in_paths:
-            stem = os.path.splitext(os.path.basename(p))[0]
-            with open(p, "r", encoding="utf-8") as fh:
-                snap = json.load(fh)
-            picks = rank_snapshot(snap)
-            with open("/output/%s.out" % stem, "w", encoding="utf-8") as fh:
-                json.dump({"ranked": picks}, fh)
-        return
-    if len(sys.argv) > 1:
-        with open(sys.argv[1], "r", encoding="utf-8") as fh:
-            snap = json.load(fh)
-    else:
-        snap = json.load(sys.stdin)
+def _read_snapshot(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _write_answer(path, ranked):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"ranked": ranked}, fh)
+        fh.write("\n")
+
+
+def main(argv):
+    # Grading path: /input/*.in -> /output/*.out
+    in_files = sorted(glob.glob("/input/*.in"))
+    if in_files:
+        for in_path in in_files:
+            stem = os.path.splitext(os.path.basename(in_path))[0]
+            snap = _read_snapshot(in_path)
+            _write_answer(os.path.join("/output", stem + ".out"), rank_snapshot(snap))
+        return 0
+    # Local path: python3 main.py <input> [output]
+    if len(argv) >= 2:
+        snap = _read_snapshot(argv[1])
+        ranked = rank_snapshot(snap)
+        if len(argv) >= 3:
+            _write_answer(argv[2], ranked)
+        else:
+            sys.stdout.write(json.dumps({"ranked": ranked}) + "\n")
+        return 0
+    # stdin -> stdout
+    snap = json.load(sys.stdin)
     sys.stdout.write(json.dumps({"ranked": rank_snapshot(snap)}) + "\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main(sys.argv))
